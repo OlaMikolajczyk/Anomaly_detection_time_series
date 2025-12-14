@@ -161,14 +161,23 @@ def extract_features(window):
         np.max(window) - np.min(window)
     ]
     
-    fft_vals = np.abs(np.fft.fft(window))
-    features.append(np.sum(fft_vals[:len(fft_vals)//2]**2))
+    fft_vals = np.abs(np.fft.rfft(window))
     
-    fft_freqs = np.fft.fftfreq(len(window))
-    positive_freqs = fft_freqs[:len(fft_freqs)//2]
-    positive_fft = fft_vals[:len(fft_vals)//2]
-    if np.sum(positive_fft) > 0:
-        features.append(np.sum(positive_freqs * positive_fft) / np.sum(positive_fft))
+    num_bands = 5
+    bands = np.array_split(fft_vals, num_bands)
+    
+    for band in bands:
+        if len(band) > 0:
+            features.append(np.sum(band**2))
+        else:
+            features.append(0)
+            
+    features.append(np.sum(fft_vals**2))
+    
+    if np.sum(fft_vals) > 0:
+        frequencies = np.fft.rfftfreq(len(window))
+        spectral_centroid = np.sum(frequencies * fft_vals) / np.sum(fft_vals)
+        features.append(spectral_centroid)
     else:
         features.append(0)
     
@@ -286,13 +295,40 @@ def compute_metrics(y_true, y_pred, y_scores):
     pr_auc = auc(recall, precision)
     f1 = f1_score(y_true, y_pred)
     recall_out = recall_score(y_true, y_pred)
-    precision_out = np.sum((y_pred == 1) & (y_true == 1)) / np.sum(y_pred) if np.sum(y_pred) > 0 else 0.0
+    if np.sum(y_pred) > 0:
+        precision_out = np.sum((y_pred == 1) & (y_true == 1)) / np.sum(y_pred)
+    else:
+        precision_out = 0.0
     
-    first_anomaly = np.where(y_true == 1)[0]
-    first_detection = np.where(y_pred == 1)[0]
-    latency = max(0, first_detection[0] - first_anomaly[0]) if len(first_anomaly) > 0 and len(first_detection) > 0 else -1
+    latencies = []
     
-    return {'PR-AUC': pr_auc, 'F1': f1, 'Recall': recall_out, 'Precision': precision_out, 'Latency': latency}
+    diff = np.diff(np.concatenate(([0], y_true, [0])))
+    anomaly_starts = np.where(diff == 1)[0]
+    anomaly_ends = np.where(diff == -1)[0]
+    
+    for start, end in zip(anomaly_starts, anomaly_ends):
+        segment_pred = y_pred[start:end]
+        
+        detection_indices = np.where(segment_pred == 1)[0]
+        
+        if len(detection_indices) > 0:
+            first_detection_in_segment = detection_indices[0]
+            latencies.append(first_detection_in_segment)
+        else:
+            pass
+            
+    if len(latencies) > 0:
+        avg_latency = np.mean(latencies)
+    else:
+        avg_latency = -1 
+    
+    return {
+        'PR-AUC': pr_auc, 
+        'F1': f1, 
+        'Recall': recall_out, 
+        'Precision': precision_out, 
+        'Latency': avg_latency
+    }
 
 
 def visualize_anomalies(data, window_indices, anomaly_scores, true_labels, title, window_size):
@@ -377,12 +413,9 @@ def run_experiment(data, labels, name, window_size=256, overlap=0.5, latent_dim=
     print(f"{'='*70}")
     
     start = time.time()
+    
     windows, window_idx = create_sliding_windows(data, window_size, overlap)
 
-    scaler_ae = MinMaxScaler()
-    orig_shape = windows.shape
-    windows = scaler_ae.fit_transform(windows.reshape(-1, 1)).reshape(orig_shape)
-    
     window_labels = []
     for idx in window_idx:
         if labels is not None and len(labels) > idx:
@@ -390,29 +423,51 @@ def run_experiment(data, labels, name, window_size=256, overlap=0.5, latent_dim=
         else:
             window_labels.append(0)
     window_labels = np.array(window_labels)
-    
+
     print(f"Windows: {len(windows)} (Normal: {np.sum(window_labels==0)}, Anomaly: {np.sum(window_labels==1)})")
+
+    scaler_ae = MinMaxScaler()
+    orig_shape = windows.shape
+    
+    normal_indices = np.where(window_labels == 0)[0]
+    
+    if len(normal_indices) > 0:
+        scaler_ae.fit(windows[normal_indices].reshape(-1, 1))
+    else:
+        # Fallback
+        scaler_ae.fit(windows.reshape(-1, 1))
+        
+    windows = scaler_ae.transform(windows.reshape(-1, 1)).reshape(orig_shape)
     
     normal_windows = windows[window_labels == 0]
     if len(normal_windows) == 0:
+        print("Error: Brak normalnych okien do treningu")
         return None
     
     features = extract_all_features(windows)
-    scaler = StandardScaler()
-    features_scaled = scaler.fit_transform(features)
+    scaler_feat = StandardScaler()
+    
+    if len(normal_indices) > 0:
+        scaler_feat.fit(features[normal_indices])
+    else:
+        scaler_feat.fit(features)
+        
+    features_scaled = scaler_feat.transform(features)
     
     print("\nClassical Methods:")
     iso = IsolationForest(contamination=0.1, random_state=42, n_estimators=100)
     iso.fit(features_scaled[window_labels == 0])
     iso_scores = -iso.score_samples(features_scaled)
-    iso_pred = (iso_scores > np.percentile(iso_scores[window_labels == 0], 90)).astype(int)
+    iso_threshold = np.percentile(iso_scores[window_labels == 0], 90)
+    iso_pred = (iso_scores > iso_threshold).astype(int)
     iso_metrics = compute_metrics(window_labels, iso_pred, iso_scores)
     print(f"  IF:  F1={iso_metrics['F1']:.4f}, PR-AUC={iso_metrics['PR-AUC']:.4f}")
     
     lof = LocalOutlierFactor(contamination=0.1, novelty=True, n_neighbors=20)
     lof.fit(features_scaled[window_labels == 0])
     lof_scores = -lof.score_samples(features_scaled)
-    lof_pred = (lof_scores > np.percentile(lof_scores[window_labels == 0], 90)).astype(int)
+    lof_threshold = np.percentile(lof_scores[window_labels == 0], 90)
+    lof_pred = (lof_scores > lof_threshold).astype(int)
     lof_metrics = compute_metrics(window_labels, lof_pred, lof_scores)
     print(f"  LOF: F1={lof_metrics['F1']:.4f}, PR-AUC={lof_metrics['PR-AUC']:.4f}")
     
@@ -423,8 +478,10 @@ def run_experiment(data, labels, name, window_size=256, overlap=0.5, latent_dim=
     conv_ae = Conv1DAE(window_size, latent_dim)
     conv_ae = train_autoencoder(conv_ae, train_loader, epochs, model_name="Conv-AE")
     conv_errors = compute_reconstruction_errors(conv_ae, windows)
+    
     normal_conv_errors = conv_errors[window_labels == 0]
     conv_threshold = np.mean(normal_conv_errors) + 3 * np.std(normal_conv_errors)
+    
     conv_pred = (conv_errors > conv_threshold).astype(int)
     conv_metrics = compute_metrics(window_labels, conv_pred, conv_errors)
 
@@ -435,8 +492,10 @@ def run_experiment(data, labels, name, window_size=256, overlap=0.5, latent_dim=
         lstm_ae = LSTMAE(input_dim=1, hidden_dim=32, latent_dim=latent_dim)
         lstm_ae = train_autoencoder(lstm_ae, train_loader, epochs, model_name="LSTM-AE")
         lstm_errors = compute_reconstruction_errors(lstm_ae, windows)
+        
         normal_lstm_errors = lstm_errors[window_labels == 0]
         lstm_threshold = np.mean(normal_lstm_errors) + 3 * np.std(normal_lstm_errors)
+        
         lstm_pred = (lstm_errors > lstm_threshold).astype(int)
         lstm_metrics = compute_metrics(window_labels, lstm_pred, lstm_errors)
 
@@ -457,7 +516,6 @@ def run_experiment(data, labels, name, window_size=256, overlap=0.5, latent_dim=
     if lstm_metrics:
         results['LSTM AE'] = lstm_metrics
     return results
-
 
 def analyze_parameters(data, labels, name):
     print(f"\n{'='*70}")
